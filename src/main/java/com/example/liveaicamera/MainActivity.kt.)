@@ -1,0 +1,516 @@
+package com.example.liveaicamera
+
+import android.Manifest
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.Matrix
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import android.view.Gravity
+import android.view.Surface
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.CameraEffect
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOutput
+import androidx.camera.core.SurfaceProcessor
+import androidx.camera.core.SurfaceRequest
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var previewView: PreviewView
+    private lateinit var captureButton: Button
+    private lateinit var glExecutor: ExecutorService
+    private lateinit var sharpenProcessor: SharpenSurfaceProcessor
+
+    private val requestPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                startCamera()
+            } else {
+                Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show()
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        glExecutor = Executors.newSingleThreadExecutor()
+        sharpenProcessor = SharpenSurfaceProcessor(glExecutor) { bitmap ->
+            saveBitmapToGallery(bitmap)
+        }
+
+        val rootLayout = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.BLACK)
+        }
+
+        previewView = PreviewView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+
+        captureButton = Button(this).apply {
+            text = "Capture"
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = 72
+            }
+            setOnClickListener {
+                sharpenProcessor.requestStillCapture()
+            }
+        }
+
+        rootLayout.addView(previewView)
+        rootLayout.addView(captureButton)
+        setContentView(rootLayout)
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            startCamera()
+        } else {
+            requestPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun startCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            val cameraProvider = cameraProviderFuture.get()
+
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+
+            val sharpenEffect = object : CameraEffect(
+                PREVIEW,
+                glExecutor,
+                sharpenProcessor,
+                { throwable ->
+                    runOnUiThread {
+                        Toast.makeText(
+                            this,
+                            "Effect error: ${throwable.localizedMessage}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            ) {}
+
+            val useCaseGroup = UseCaseGroup.Builder()
+                .addUseCase(preview)
+                .addEffect(sharpenEffect)
+                .build()
+
+            try {
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    useCaseGroup
+                )
+            } catch (e: Exception) {
+                Toast.makeText(this, "Failed to bind camera: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun saveBitmapToGallery(bitmap: Bitmap) {
+        val filename = "AI_Cam_${System.currentTimeMillis()}.jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/LiveAICamera")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        if (uri == null) {
+            runOnUiThread {
+                Toast.makeText(this, "Failed to create gallery entry", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            }
+            bitmap.recycle()
+            runOnUiThread {
+                Toast.makeText(this, "Saved sharpened photo to Gallery", Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            runOnUiThread {
+                Toast.makeText(this, "Error saving photo: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        glExecutor.execute { sharpenProcessor.release() }
+        glExecutor.shutdown()
+    }
+}
+
+private class SharpenSurfaceProcessor(
+    private val glExecutor: ExecutorService,
+    private val onStillCaptured: (Bitmap) -> Unit
+) : SurfaceProcessor {
+
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglConfig: EGLConfig? = null
+
+    private var programId = 0
+    private var oesTextureId = 0
+    private var inputSurfaceTexture: SurfaceTexture? = null
+    private var inputSurface: Surface? = null
+
+    private var outputSurface: Surface? = null
+    private var outputEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var outputWidth = 0
+    private var outputHeight = 0
+
+    private val surfaceTransform = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private val captureRequested = AtomicBoolean(false)
+    private var glInitialized = false
+
+    private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(QUAD_COORDS.size * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .put(QUAD_COORDS)
+        .apply { position(0) }
+
+    private val texCoordBuffer: FloatBuffer = ByteBuffer.allocateDirect(TEX_COORDS.size * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .put(TEX_COORDS)
+        .apply { position(0) }
+
+    fun requestStillCapture() {
+        captureRequested.set(true)
+    }
+
+    override fun onInputSurface(surfaceRequest: SurfaceRequest) {
+        glExecutor.execute {
+            ensureGlInitialized()
+
+            inputSurfaceTexture?.setOnFrameAvailableListener(null)
+            inputSurface?.release()
+            inputSurfaceTexture?.release()
+
+            val texId = createExternalOesTexture()
+            oesTextureId = texId
+            val resolution = surfaceRequest.resolution
+            val surfaceTexture = SurfaceTexture(texId).apply {
+                setDefaultBufferSize(resolution.width, resolution.height)
+                setOnFrameAvailableListener({ renderLatestFrame() }, null)
+            }
+            val surface = Surface(surfaceTexture)
+
+            inputSurfaceTexture = surfaceTexture
+            inputSurface = surface
+
+            surfaceRequest.provideSurface(surface, glExecutor) {
+                surface.release()
+                surfaceTexture.release()
+                if (inputSurfaceTexture === surfaceTexture) {
+                    inputSurfaceTexture = null
+                    inputSurface = null
+                }
+            }
+        }
+    }
+
+    override fun onOutputSurface(surfaceOutput: SurfaceOutput) {
+        glExecutor.execute {
+            ensureGlInitialized()
+            destroyOutputSurface()
+
+            val size = surfaceOutput.size
+            outputWidth = size.width
+            outputHeight = size.height
+            outputSurface = surfaceOutput.getSurface(glExecutor) {
+                destroyOutputSurface()
+            }
+
+            val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+            outputEglSurface = EGL14.eglCreateWindowSurface(
+                eglDisplay,
+                eglConfig,
+                outputSurface,
+                surfaceAttribs,
+                0
+            )
+        }
+    }
+
+    private fun renderLatestFrame() {
+        val st = inputSurfaceTexture ?: return
+        if (!glInitialized || outputEglSurface == EGL14.EGL_NO_SURFACE) return
+
+        EGL14.eglMakeCurrent(eglDisplay, outputEglSurface, outputEglSurface, eglContext)
+        st.updateTexImage()
+        st.getTransformMatrix(surfaceTransform)
+
+        GLES20.glViewport(0, 0, outputWidth, outputHeight)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        GLES20.glUseProgram(programId)
+
+        val posLoc = GLES20.glGetAttribLocation(programId, "aPosition")
+        val texLoc = GLES20.glGetAttribLocation(programId, "aTexCoord")
+        val matrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix")
+        val texelLoc = GLES20.glGetUniformLocation(programId, "uTexelSize")
+        val amountLoc = GLES20.glGetUniformLocation(programId, "uSharpenAmount")
+        val samplerLoc = GLES20.glGetUniformLocation(programId, "uCameraTex")
+
+        GLES20.glEnableVertexAttribArray(posLoc)
+        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+        GLES20.glEnableVertexAttribArray(texLoc)
+        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+
+        GLES20.glUniformMatrix4fv(matrixLoc, 1, false, surfaceTransform, 0)
+        val dx = if (outputWidth > 0) 1f / outputWidth else 1f / 1080f
+        val dy = if (outputHeight > 0) 1f / outputHeight else 1f / 1920f
+        GLES20.glUniform2f(texelLoc, dx, dy)
+        GLES20.glUniform1f(amountLoc, 0.85f)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES20.glUniform1i(samplerLoc, 0)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        if (captureRequested.getAndSet(false) && outputWidth > 0 && outputHeight > 0) {
+            val bitmap = readPixelsToBitmap(outputWidth, outputHeight)
+            onStillCaptured(bitmap)
+        }
+
+        EGL14.eglSwapBuffers(eglDisplay, outputEglSurface)
+
+        GLES20.glDisableVertexAttribArray(posLoc)
+        GLES20.glDisableVertexAttribArray(texLoc)
+    }
+
+    private fun readPixelsToBitmap(width: Int, height: Int): Bitmap {
+        val buffer = ByteBuffer.allocateDirect(width * height * 4)
+            .order(ByteOrder.nativeOrder())
+        GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 1)
+        GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer)
+        buffer.rewind()
+
+        val rawBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        rawBitmap.copyPixelsFromBuffer(buffer)
+
+        val flipMatrix = android.graphics.Matrix().apply { postScale(1f, -1f) }
+        val uprightBitmap = Bitmap.createBitmap(rawBitmap, 0, 0, width, height, flipMatrix, true)
+        rawBitmap.recycle()
+        return uprightBitmap
+    }
+
+    private fun ensureGlInitialized() {
+        if (glInitialized) return
+
+        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        val version = IntArray(2)
+        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+
+        val configAttribs = intArrayOf(
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0)
+        eglConfig = configs[0]
+
+        val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        eglContext = EGL14.eglCreateContext(
+            eglDisplay,
+            eglConfig,
+            EGL14.EGL_NO_CONTEXT,
+            contextAttribs,
+            0
+        )
+
+        val pbufferAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
+        val tempSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
+        EGL14.eglMakeCurrent(eglDisplay, tempSurface, tempSurface, eglContext)
+
+        programId = createProgram(VERTEX_SHADER, UNSHARP_FRAGMENT_SHADER)
+        glInitialized = true
+    }
+
+    private fun createExternalOesTexture(): Int {
+        val textures = IntArray(1)
+        GLES20.glGenTextures(1, textures, 0)
+        val id = textures[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, id)
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        return id
+    }
+
+    private fun createProgram(vertexSource: String, fragmentSource: String): Int {
+        val vShader = compileShader(GLES20.GL_VERTEX_SHADER, vertexSource)
+        val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
+        val program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vShader)
+        GLES20.glAttachShader(program, fShader)
+        GLES20.glLinkProgram(program)
+        return program
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, source)
+        GLES20.glCompileShader(shader)
+        return shader
+    }
+
+    private fun destroyOutputSurface() {
+        if (outputEglSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            EGL14.eglDestroySurface(eglDisplay, outputEglSurface)
+            outputEglSurface = EGL14.EGL_NO_SURFACE
+        }
+        outputSurface = null
+    }
+
+    fun release() {
+        destroyOutputSurface()
+        inputSurface?.release()
+        inputSurfaceTexture?.release()
+        if (programId != 0) {
+            GLES20.glDeleteProgram(programId)
+            programId = 0
+        }
+        if (eglContext != EGL14.EGL_NO_CONTEXT && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglDestroyContext(eglDisplay, eglContext)
+            eglContext = EGL14.EGL_NO_CONTEXT
+        }
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglTerminate(eglDisplay)
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+        }
+        glInitialized = false
+    }
+
+    companion object {
+        private val QUAD_COORDS = floatArrayOf(
+            -1f, -1f,
+             1f, -1f,
+            -1f,  1f,
+             1f,  1f
+        )
+
+        private val TEX_COORDS = floatArrayOf(
+            0f, 0f,
+            1f, 0f,
+            0f, 1f,
+            1f, 1f
+        )
+
+        private const val VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec2 aTexCoord;
+            uniform mat4 uTexMatrix;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+            }
+        """
+
+        private const val UNSHARP_FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES uCameraTex;
+            uniform vec2 uTexelSize;
+            uniform float uSharpenAmount;
+
+            void main() {
+                vec3 center = texture2D(uCameraTex, vTexCoord).rgb;
+                vec3 n = texture2D(uCameraTex, vTexCoord + vec2(0.0, uTexelSize.y)).rgb;
+                vec3 s = texture2D(uCameraTex, vTexCoord - vec2(0.0, uTexelSize.y)).rgb;
+                vec3 e = texture2D(uCameraTex, vTexCoord + vec2(uTexelSize.x, 0.0)).rgb;
+                vec3 w = texture2D(uCameraTex, vTexCoord - vec2(uTexelSize.x, 0.0)).rgb;
+
+                vec3 blur = (n + s + e + w) * 0.25;
+                vec3 sharpened = center + uSharpenAmount * (center - blur);
+                gl_FragColor = vec4(clamp(sharpened, 0.0, 1.0), 1.0);
+            }
+        """
+    }
+}
