@@ -16,6 +16,8 @@ import android.opengl.GLES20
 import android.opengl.Matrix
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.Surface
@@ -26,6 +28,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraEffect
+import androidx.camera.core.CameraEffect.PREVIEW
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOutput
@@ -48,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var captureButton: Button
     private lateinit var glExecutor: ExecutorService
     private lateinit var sharpenProcessor: SharpenSurfaceProcessor
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val requestPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -112,33 +116,33 @@ class MainActivity : AppCompatActivity() {
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
-            val cameraProvider = cameraProviderFuture.get()
-
-            val preview = Preview.Builder().build().also {
-                it.surfaceProvider = previewView.surfaceProvider
-            }
-
-            val sharpenEffect = object : CameraEffect(
-                PREVIEW,
-                glExecutor,
-                sharpenProcessor,
-                { throwable ->
-                    runOnUiThread {
-                        Toast.makeText(
-                            this,
-                            "Effect error: ${throwable.localizedMessage}",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
-            ) {}
-
-            val useCaseGroup = UseCaseGroup.Builder()
-                .addUseCase(preview)
-                .addEffect(sharpenEffect)
-                .build()
-
             try {
+                val cameraProvider = cameraProviderFuture.get()
+
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+
+                val sharpenEffect = object : CameraEffect(
+                    PREVIEW,
+                    glExecutor,
+                    sharpenProcessor,
+                    { throwable ->
+                        mainHandler.post {
+                            Toast.makeText(
+                                this,
+                                "Effect error: ${throwable.localizedMessage}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                ) {}
+
+                val useCaseGroup = UseCaseGroup.Builder()
+                    .addUseCase(preview)
+                    .addEffect(sharpenEffect)
+                    .build()
+
                 cameraProvider.unbindAll()
                 cameraProvider.bindToLifecycle(
                     this,
@@ -146,7 +150,7 @@ class MainActivity : AppCompatActivity() {
                     useCaseGroup
                 )
             } catch (e: Exception) {
-                Toast.makeText(this, "Failed to bind camera: ${e.message}", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Failed to start camera: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -164,7 +168,7 @@ class MainActivity : AppCompatActivity() {
 
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
         if (uri == null) {
-            runOnUiThread {
+            mainHandler.post {
                 Toast.makeText(this, "Failed to create gallery entry", Toast.LENGTH_SHORT).show()
             }
             return
@@ -180,11 +184,11 @@ class MainActivity : AppCompatActivity() {
                 contentResolver.update(uri, values, null, null)
             }
             bitmap.recycle()
-            runOnUiThread {
+            mainHandler.post {
                 Toast.makeText(this, "Saved sharpened photo to Gallery", Toast.LENGTH_SHORT).show()
             }
         } catch (e: Exception) {
-            runOnUiThread {
+            mainHandler.post {
                 Toast.makeText(this, "Error saving photo: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }
@@ -192,8 +196,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        glExecutor.execute { sharpenProcessor.release() }
-        glExecutor.shutdown()
+        if (!glExecutor.isShutdown) {
+            glExecutor.execute { sharpenProcessor.release() }
+            glExecutor.shutdown()
+        }
     }
 }
 
@@ -237,107 +243,135 @@ private class SharpenSurfaceProcessor(
     }
 
     override fun onInputSurface(surfaceRequest: SurfaceRequest) {
+        if (glExecutor.isShutdown) {
+            surfaceRequest.willNotProvideSurface()
+            return
+        }
         glExecutor.execute {
-            ensureGlInitialized()
-
-            inputSurfaceTexture?.setOnFrameAvailableListener(null)
-            inputSurface?.release()
-            inputSurfaceTexture?.release()
-
-            val texId = createExternalOesTexture()
-            oesTextureId = texId
-            val resolution = surfaceRequest.resolution
-            val surfaceTexture = SurfaceTexture(texId).apply {
-                setDefaultBufferSize(resolution.width, resolution.height)
-                setOnFrameAvailableListener({ renderLatestFrame() }, null)
-            }
-            val surface = Surface(surfaceTexture)
-
-            inputSurfaceTexture = surfaceTexture
-            inputSurface = surface
-
-            surfaceRequest.provideSurface(surface, glExecutor) {
-                surface.release()
-                surfaceTexture.release()
-                if (inputSurfaceTexture === surfaceTexture) {
-                    inputSurfaceTexture = null
-                    inputSurface = null
+            try {
+                if (!ensureGlInitialized()) {
+                    surfaceRequest.willNotProvideSurface()
+                    return@execute
                 }
+
+                inputSurfaceTexture?.setOnFrameAvailableListener(null)
+                inputSurface?.release()
+                inputSurfaceTexture?.release()
+
+                val texId = createExternalOesTexture()
+                oesTextureId = texId
+                val resolution = surfaceRequest.resolution
+                val surfaceTexture = SurfaceTexture(texId).apply {
+                    setDefaultBufferSize(resolution.width, resolution.height)
+                    setOnFrameAvailableListener({
+                        if (!glExecutor.isShutdown) {
+                            glExecutor.execute { renderLatestFrame() }
+                        }
+                    })
+                }
+                val surface = Surface(surfaceTexture)
+
+                inputSurfaceTexture = surfaceTexture
+                inputSurface = surface
+
+                surfaceRequest.provideSurface(surface, glExecutor) {
+                    surface.release()
+                    surfaceTexture.release()
+                    if (inputSurfaceTexture === surfaceTexture) {
+                        inputSurfaceTexture = null
+                        inputSurface = null
+                    }
+                }
+            } catch (_: Exception) {
+                surfaceRequest.willNotProvideSurface()
             }
         }
     }
 
     override fun onOutputSurface(surfaceOutput: SurfaceOutput) {
+        if (glExecutor.isShutdown) return
         glExecutor.execute {
-            ensureGlInitialized()
-            destroyOutputSurface()
+            try {
+                if (!ensureGlInitialized()) return@execute
+                destroyOutputSurface()
 
-            val size = surfaceOutput.size
-            outputWidth = size.width
-            outputHeight = size.height
-            outputSurface = surfaceOutput.getSurface(glExecutor) {
+                val size = surfaceOutput.size
+                outputWidth = size.width
+                outputHeight = size.height
+                outputSurface = surfaceOutput.getSurface(glExecutor) {
+                    destroyOutputSurface()
+                }
+
+                val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+                val config = eglConfig ?: return@execute
+                outputEglSurface = EGL14.eglCreateWindowSurface(
+                    eglDisplay,
+                    config,
+                    outputSurface,
+                    surfaceAttribs,
+                    0
+                )
+            } catch (_: Exception) {
                 destroyOutputSurface()
             }
-
-            val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
-            outputEglSurface = EGL14.eglCreateWindowSurface(
-                eglDisplay,
-                eglConfig,
-                outputSurface,
-                surfaceAttribs,
-                0
-            )
         }
     }
 
     private fun renderLatestFrame() {
         val st = inputSurfaceTexture ?: return
+        val config = eglConfig ?: return
         if (!glInitialized || outputEglSurface == EGL14.EGL_NO_SURFACE) return
 
-        EGL14.eglMakeCurrent(eglDisplay, outputEglSurface, outputEglSurface, eglContext)
-        st.updateTexImage()
-        st.getTransformMatrix(surfaceTransform)
+        try {
+            if (!EGL14.eglMakeCurrent(eglDisplay, outputEglSurface, outputEglSurface, eglContext)) {
+                return
+            }
+            st.updateTexImage()
+            st.getTransformMatrix(surfaceTransform)
 
-        GLES20.glViewport(0, 0, outputWidth, outputHeight)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glViewport(0, 0, outputWidth, outputHeight)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        GLES20.glUseProgram(programId)
+            GLES20.glUseProgram(programId)
 
-        val posLoc = GLES20.glGetAttribLocation(programId, "aPosition")
-        val texLoc = GLES20.glGetAttribLocation(programId, "aTexCoord")
-        val matrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix")
-        val texelLoc = GLES20.glGetUniformLocation(programId, "uTexelSize")
-        val amountLoc = GLES20.glGetUniformLocation(programId, "uSharpenAmount")
-        val samplerLoc = GLES20.glGetUniformLocation(programId, "uCameraTex")
+            val posLoc = GLES20.glGetAttribLocation(programId, "aPosition")
+            val texLoc = GLES20.glGetAttribLocation(programId, "aTexCoord")
+            val matrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix")
+            val texelLoc = GLES20.glGetUniformLocation(programId, "uTexelSize")
+            val amountLoc = GLES20.glGetUniformLocation(programId, "uSharpenAmount")
+            val samplerLoc = GLES20.glGetUniformLocation(programId, "uCameraTex")
 
-        GLES20.glEnableVertexAttribArray(posLoc)
-        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+            GLES20.glEnableVertexAttribArray(posLoc)
+            GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
 
-        GLES20.glEnableVertexAttribArray(texLoc)
-        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+            GLES20.glEnableVertexAttribArray(texLoc)
+            GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
 
-        GLES20.glUniformMatrix4fv(matrixLoc, 1, false, surfaceTransform, 0)
-        val dx = if (outputWidth > 0) 1f / outputWidth else 1f / 1080f
-        val dy = if (outputHeight > 0) 1f / outputHeight else 1f / 1920f
-        GLES20.glUniform2f(texelLoc, dx, dy)
-        GLES20.glUniform1f(amountLoc, 0.85f)
+            GLES20.glUniformMatrix4fv(matrixLoc, 1, false, surfaceTransform, 0)
+            val dx = if (outputWidth > 0) 1f / outputWidth else 1f / 1080f
+            val dy = if (outputHeight > 0) 1f / outputHeight else 1f / 1920f
+            GLES20.glUniform2f(texelLoc, dx, dy)
+            GLES20.glUniform1f(amountLoc, 0.85f)
 
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        GLES20.glUniform1i(samplerLoc, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+            GLES20.glUniform1i(samplerLoc, 0)
 
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-        if (captureRequested.getAndSet(false) && outputWidth > 0 && outputHeight > 0) {
-            val bitmap = readPixelsToBitmap(outputWidth, outputHeight)
-            onStillCaptured(bitmap)
+            if (captureRequested.getAndSet(false) && outputWidth > 0 && outputHeight > 0) {
+                val bitmap = readPixelsToBitmap(outputWidth, outputHeight)
+                onStillCaptured(bitmap)
+            }
+
+            EGL14.eglSwapBuffers(eglDisplay, outputEglSurface)
+
+            GLES20.glDisableVertexAttribArray(posLoc)
+            GLES20.glDisableVertexAttribArray(texLoc)
+        } catch (_: Exception) {
+            // Avoid crashing render loop on transient surface errors
         }
-
-        EGL14.eglSwapBuffers(eglDisplay, outputEglSurface)
-
-        GLES20.glDisableVertexAttribArray(posLoc)
-        GLES20.glDisableVertexAttribArray(texLoc)
     }
 
     private fun readPixelsToBitmap(width: Int, height: Int): Bitmap {
@@ -356,12 +390,14 @@ private class SharpenSurfaceProcessor(
         return uprightBitmap
     }
 
-    private fun ensureGlInitialized() {
-        if (glInitialized) return
+    private fun ensureGlInitialized(): Boolean {
+        if (glInitialized) return true
 
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return false
+
         val version = IntArray(2)
-        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return false
 
         val configAttribs = intArrayOf(
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
@@ -373,24 +409,29 @@ private class SharpenSurfaceProcessor(
         )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0)
-        eglConfig = configs[0]
+        if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0)) {
+            return false
+        }
+        val chosen = configs[0] ?: return false
+        eglConfig = chosen
 
         val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
         eglContext = EGL14.eglCreateContext(
             eglDisplay,
-            eglConfig,
+            chosen,
             EGL14.EGL_NO_CONTEXT,
             contextAttribs,
             0
         )
+        if (eglContext == EGL14.EGL_NO_CONTEXT) return false
 
         val pbufferAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
-        val tempSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
-        EGL14.eglMakeCurrent(eglDisplay, tempSurface, tempSurface, eglContext)
+        val tempSurface = EGL14.eglCreatePbufferSurface(eglDisplay, chosen, pbufferAttribs, 0)
+        if (!EGL14.eglMakeCurrent(eglDisplay, tempSurface, tempSurface, eglContext)) return false
 
         programId = createProgram(VERTEX_SHADER, UNSHARP_FRAGMENT_SHADER)
         glInitialized = true
+        return true
     }
 
     private fun createExternalOesTexture(): Int {
